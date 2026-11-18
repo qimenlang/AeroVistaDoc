@@ -1,266 +1,186 @@
-# LOD 分层实例设计
+# LOD 分层实例
 
-本文定义大量同类实例在 GPU 上逐实例裁剪、选择 LOD 并绘制的方案。实例的摆放与锚点沿用[实例渲染设计.md](../引擎基础功能/实例渲染设计.md)，但不再让一个普通 `InstanceDraw` 把同一份网格画给组内全部实例。
+用现有 `vsg::LOD` 按片切换植被网格。一片是边长为 `cellSizeMeters` 的方格。一种植物一个 `vsg::LOD`，整片一帧只用一档。分组参考 [unreal植被实例方案参考.md](./unreal植被实例方案参考.md)：Unreal 以 256 米格子装植被，一格一种一个组件，组件内再按簇选档。本文取其中的格子和「一种一个绘制单位」，这一步不建簇，整片一档。摆放见 [植被系统设计.md](./植被系统设计.md)，挂接见 [实例渲染设计.md](../引擎基础功能/实例渲染设计.md)。
 
-**一句话**：Compute Shader 每帧读取实例包围球和相机参数，把可见实例 ID 压入各 LOD 的列表并生成 `VkDrawIndexedIndirectCommand`；随后每个 LOD 网格各执行一次 indirect draw，顶点着色器通过实例 ID 重映射表读取原始位姿。
+**一句话**：球心在方格中心。片半径是方格包围球半径加上该物种最大一棵树的包围球半径。选档假设球心有一棵未缩放的树，单株半径取各档包围盒对角线一半的最大值，用它算屏幕占比，再换算成写进 `vsg::LOD` 的阈值。
 
 ---
 
 ## 目录
 
-1. [目标与边界](#1-目标与边界)
-2. [为什么不能直接使用 InstanceNode](#2-为什么不能直接使用-instancenode)
-3. [运行时结构](#3-运行时结构)
-4. [屏幕占比、分层与合批](#4-屏幕占比分层与合批)
-5. [GPU 数据](#5-gpu-数据)
-6. [每帧执行过程](#6-每帧执行过程)
-7. [LOD 过渡](#7-lod-过渡)
-8. [同步与资源约束](#8-同步与资源约束)
-9. [VSG 集成方式](#9-vsg-集成方式)
-10. [降级与暂不处理](#10-降级与暂不处理)
-11. [实现分步](#11-实现分步)
-12. [与现有文档及实现关系](#12-与现有文档及实现关系)
-13. [问题自查（待讨论）](#13-问题自查待讨论)
+1. [目标与范围](#1-目标与范围)
+2. [片与物种](#2-片与物种)
+3. [场景图](#3-场景图)
+4. [包围球](#4-包围球)
+5. [选档](#5-选档)
+6. [后续接在哪](#6-后续接在哪)
+7. [功能梳理](#7-功能梳理)
+8. [验收要点](#8-验收要点)
+9. [TODO](#9-todo)
+10. [与现有文档关系](#10-与现有文档关系)
+11. [问题自查（待讨论）](#11-问题自查待讨论)
 
 ---
 
-## 1. 目标与边界
+## 1. 目标与范围
 
-目标：
+**做**：
 
-- 同一实例组中的每个实例根据自己的投影尺寸选择 LOD，而不是整组共用一个 LOD。
-- 视锥外实例不进入图形绘制。
-- CPU 不逐实例遍历、分桶或回读结果；实例数量增加时，CPU 提交量保持为固定的「每组一次 compute、每个 LOD 一次 draw」。
-- LOD 判断沿用 VSG 的包围球屏幕高度占比语义，阈值仍表示 `minimumScreenHeightRatio`。
-- 保留原实例数组和锚点语义；GPU 输出只保存可见实例 ID，不复制整份位姿。
-
-本文处理刚体实例的绘制选择，不负责植被的生成、地形贴合、流式加载、风动画和阴影级别选择。它也不是 `PagedLOD`：LOD 网格已经在显存中，切换时不触发文件加载。
-
----
-
-## 2. 为什么不能直接使用 InstanceNode
-
-现有 `InstanceNode` 提供一组 `translations`、`rotations`、`scales` 和固定的 `instanceCount`。其叶子 `InstanceDraw` / `InstanceDrawIndexed` 最终发出普通 `vkCmdDraw*`，一个 draw 的顶点或索引范围已经确定。因此同一次普通 instanced draw 只能让所有实例使用同一份网格，不能让不同实例各自选择不同 LOD。
-
-本文采用成熟的 GPU-driven 路径：GPU culling + LOD classification + instance compaction + indirect draw。其共同点不是在一次普通 draw 内动态更换 mesh，而是先把实例按 LOD 压缩成多个列表，再让每个 mesh 消费自己的列表。Mesh Shader 可以把分类与 meshlet 发射结合，但不是完成逐实例 LOD 的必要条件。
-
-本文改为：
-
-```text
-原始实例数据
-  translations / rotations / scales / bounds
-                    │
-                    ▼
-       Compute：视锥裁剪 + LOD 选择
-          │             │             │
-          ▼             ▼             ▼
-      LOD0 IDs       LOD1 IDs       LOD2 IDs
-          │             │             │
-          ▼             ▼             ▼
-     LOD0 mesh      LOD1 mesh      LOD2 mesh
-     indirect draw  indirect draw  indirect draw
-```
-
----
-
-## 3. 运行时结构
-
-一个 GPU LOD 实例组包含：
-
-- 一个固定锚点矩阵，与普通实例组的 `MatrixTransform` 语义相同。
-- 一份原始实例位姿数组，以稳定的原始实例 ID 索引。
-- 每个实例一个本地包围球。球心跟随实例位姿变换，半径乘实例缩放的最大轴。
-- 一组从高精度到低精度排列的 LOD 网格。
-- 每两个相邻 LOD 之间一个屏幕高度占比阈值。
-- 每个 LOD 一块可见实例 ID 输出区和一条 indirect command。
-- 每个实例一个上一帧 LOD 状态，用于滞回和过渡。
-
-多个 LOD 网格可以放在同一顶点、索引缓冲的不同区间，也可以分别绑定。无论采用哪种布局，一条 indirect command 只对应一套确定的 mesh 和图形管线；不同 LOD 仍是不同 draw。
-
----
-
-## 4. 屏幕占比、分层与合批
-
-### 4.1 透视投影
-
-GPU 使用包围球近似屏幕占比，不计算实例真实屏幕包围盒。概念公式为：
-
-```text
-viewCenter      = view * anchor * instanceTransform * localSphereCenter
-worldRadius     = localSphereRadius * max(abs(scale.x), abs(scale.y), abs(scale.z))
-projectedRatio  = worldRadius * projectionScale / abs(viewCenter.z)
-```
-
-`projectedRatio` 表示包围球投影高度占视口高度的近似比例。它与 LOD 阈值比较，从高精度到低精度选择第一个满足条件的 LOD：
-
-```text
-projectedRatio > minimumScreenHeightRatio
-```
-
-实现时 `projectionScale`、模型变换缩放、正交投影分支和全局 `LODScale` 必须与 VSG `State::Frustum::computeLodScale()` / `State::lodDistance()` 的语义对齐，不能另设一套距离阈值。首版以 CPU 与 GPU 对同一组球体得到相同 LOD 编号作为等价标准。
-
-### 4.2 正交投影
-
-正交投影下，包围球投影尺寸与眼点距离无关，只由投影矩阵和变换缩放决定。Compute Shader 必须单独处理，不能继续除以 `viewCenter.z`。
-
-### 4.3 视锥裁剪
-
-Compute Shader 在选择 LOD 前，用变换后的世界包围球测试六个视锥平面。完全位于视锥外的实例不写入任何 LOD 列表。球与平面相交时保留实例，避免树冠在画面边缘提前消失。
-
-### 4.4 分层后重新合批
-
-屏幕占比是实例的分类键，不直接改变当前 draw 的 mesh。Compute Shader 先把实例分到不同 LOD，再将同一 LOD 的可见实例 ID 紧凑写入连续列表。后续一个 LOD 对应一个 mesh draw，因此 draw 数量取决于 LOD 层数，而不是可见实例数；各实例仍通过重映射 ID 保留自己的位姿。这就是 GPU-driven 实例 LOD 中「先按级拆开、再按级合批」的含义。
-
----
-
-## 5. GPU 数据
-
-输入数据：
-
-```text
-InstanceTransform[]       原始实例位姿
-InstanceBound[]           本地包围球
-PreviousLod[]             上一帧 LOD / 过渡状态
-CameraLodParameters       view、projection、视锥平面、LODScale
-LodThresholds[]           从高精度到低精度的屏幕占比阈值
-```
-
-输出数据：
-
-```text
-VisibleInstanceIds[LOD][] 各 LOD 的原始实例 ID
-LodCounts[LOD]            各 LOD 的可见实例数
-IndirectCommands[LOD]     VkDrawIndexedIndirectCommand
-CurrentLod[]              写回的本帧状态
-```
-
-每个 `VkDrawIndexedIndirectCommand` 的 `indexCount`、`firstIndex` 和 `vertexOffset` 在网格装载后确定；Compute Shader 每帧只生成或更新 `instanceCount` 和需要的 `firstInstance`。某个 LOD 没有可见实例时，其 `instanceCount` 为 0，仍可安全提交固定数量的 indirect draw。
-
-顶点着色器不得再用 `gl_InstanceIndex` 直接索引原始位姿：
-
-```glsl
-uint sourceInstance = visibleInstanceIds[gl_InstanceIndex];
-InstanceTransform transform = instanceTransforms[sourceInstance];
-```
-
-实例 ID 列表只做索引重映射，原始位姿不在每帧分桶时复制。
-
----
-
-## 6. 每帧执行过程
-
-每帧按以下顺序执行：
-
-1. 清零各 LOD 的计数器和 indirect command 的 `instanceCount`。
-2. 更新相机矩阵、视锥平面和 `LODScale`。
-3. Compute Shader 以一个 invocation 对应一个实例：
-   - 读取实例位姿与本地包围球；
-   - 得到锚点空间之后的球心和半径；
-   - 做视锥裁剪；
-   - 计算屏幕高度占比；
-   - 应用滞回或过渡规则，得到一个或两个目标 LOD；
-   - 对目标 LOD 计数器执行 `atomicAdd`；
-   - 将原始实例 ID 写入对应位置。
-4. 将最终计数写入各 indirect command 的 `instanceCount`。
-5. 建立 compute 写入到 indirect command 读取、vertex shader 读取之间的内存可见性。
-6. 逐 LOD 绑定对应网格与图形管线，执行固定数量的 `vkCmdDrawIndexedIndirect`。
-
-基础实现可以让 Compute Shader 直接对 command 中的 `instanceCount` 做原子累加，从而省掉单独的计数转写 dispatch；前提是该字段按 Vulkan 对齐要求放置，且同一缓冲同时具备 storage buffer 与 indirect buffer 用途。
-
----
-
-## 7. LOD 过渡
-
-只按单一阈值硬切会在视点运动时产生跳变。本文采用两层处理：
-
-1. **滞回**：升到更高 LOD 和降到更低 LOD 使用不同阈值，并读取 `PreviousLod[]`，避免实例在边界附近逐帧往返。
-2. **过渡带**：进入相邻 LOD 的过渡区时，实例同时写入两个 LOD 列表，并携带过渡权重。对 `OPAQUE` / `MASK` 植被优先使用屏幕空间抖动裁剪，使两个 LOD 的覆盖互补；不依赖透明混合排序。
-
-抖动必须使用稳定的实例 ID 与屏幕位置构造，不能只使用帧号随机，否则静止相机下会闪烁。阴影 pass 使用与主视图一致的 LOD 状态；是否采用同一抖动图案由阴影实现另行确定。
-
----
-
-## 8. 同步与资源约束
-
-同一帧中至少需要保证：
-
-- 清零操作完成后，Compute Shader 才能读写计数器和 commands。
-- Compute Shader 写完 indirect commands 后，`DRAW_INDIRECT` 阶段可见。
-- Compute Shader 写完实例 ID 列表后，顶点着色器的 storage buffer 读取可见。
-
-概念上的同步范围为：
-
-```text
-srcStage  = COMPUTE_SHADER
-srcAccess = SHADER_WRITE
-dstStage  = DRAW_INDIRECT | VERTEX_SHADER
-dstAccess = INDIRECT_COMMAND_READ | SHADER_READ
-```
-
-可见实例列表按实例总数预分配，单个 LOD 的最坏容量为全部实例。若多个 LOD 共用一块缓冲，各区间必须有固定上限或经过前缀和分配；不得让原子追加越过区间边界。首版优先使用每 LOD 固定容量，换取简单且可验证的边界。
-
-CPU 不读取本帧计数。调试统计如需回读，使用延迟 readback，并且不进入正常绘制依赖链。
-
----
-
-## 9. VSG 集成方式
-
-VSG 已提供该方案所需的底层命令：
-
-- `vsg::Dispatch` 封装 `vkCmdDispatch`；
-- `vsg::DrawIndexedIndirect` 封装 `vkCmdDrawIndexedIndirect`；
-- pipeline barrier 和 storage buffer 可表达计算到绘制的依赖；
-- `VK_EXT_mesh_shader` 与 `DrawMeshTasksIndirect*` 可作为后续路径。
-
-但现有 `InstanceNode` / `InstanceDrawIndexed` 没有逐实例 LOD 分桶，也不消费实例 ID 重映射表。因此本方案新增独立的 GPU LOD 实例节点或装配模块，不改变普通 `InstanceNode` 的既有语义。该模块负责：
-
-- 创建 compute pipeline、descriptor set、输出缓冲和 indirect commands；
-- 记录清零、dispatch、barrier 和各 LOD draw；
-- 给图形 shader 提供原始实例数组与可见实例 ID 列表；
-- 在窗口、相机或实例数据变化时更新相应资源。
-
-首版使用 Compute Shader + indexed indirect draw，不以 Mesh Shader 为前置条件。Mesh Shader 路径只有在需要 meshlet 级裁剪、且目标硬件明确支持 `VK_EXT_mesh_shader` 时再增加。
-
----
-
-## 10. 降级与暂不处理
-
-- 设备缺少所需 storage buffer、原子操作或 indirect draw 能力时，回退到现有普通 `InstanceNode`，整组使用一份网格；不在 CPU 上每帧逐实例排序。
-- 首版只处理已经驻留显存的 LOD 网格，不实现 `PagedLOD` 异步加载。
-- 不使用 GPU 结果驱动物理、碰撞、HAT/HOT/LOS；这些系统仍以植被源数据为准。
-- 不做遮挡剔除。后续若增加 Hi-Z occlusion，应放在视锥裁剪之后，并处理上一帧深度带来的延迟和快速运动保守性。
-- 不通过顶点着色器丢弃整实例冒充 GPU LOD。
-
----
-
-## 11. 实现分步
-
-1. **计算等价性**：在 GPU 上实现包围球视锥裁剪和 LOD 编号选择，验证透视、正交、非均匀缩放及 `LODScale` 与 VSG CPU 语义一致。
-2. **单 LOD 间接绘制**：建立实例 ID 重映射和 indirect command，先验证裁剪后的实例集合与原始位姿索引正确。
-3. **多 LOD 分桶**：接入多套网格和固定数量的 indirect draw，验证每个可见实例恰好进入一个稳定 LOD。
-4. **过渡**：增加上一帧状态、滞回和双 LOD 抖动过渡，验证边界附近无往返闪烁和整片跳变。
-5. **性能与容量**：以目标最大实例数验证无输出越界、无 CPU readback，比较普通 `InstanceNode` 与 GPU 分桶的 CPU/GPU 时间。
-
----
-
-## 12. 与现有文档及实现关系
-
-| 文档或实现 | 关系 |
+| 项 | 说明 |
 | --- | --- |
-| [实例渲染设计.md](../引擎基础功能/实例渲染设计.md) | 提供实例位姿、模型与唯一锚点语义。其普通 `InstanceNode` 路径保持不变；本文是按实例换网格的后续路径 |
-| [功能目标梳理.md](./功能目标梳理.md) | 本文落实「绘制成本和实例数脱钩」及近远切换不整片跳变的绘制部分 |
-| `vsg::LOD` / `vsg::PagedLOD` | 提供包围球屏幕高度占比语义，但其 `RecordTraversal` 在 CPU 上按节点选择，不用于本文的逐实例分桶 |
-| `vsg::InstanceNode` | 提供现有实例数组和 shader 绑定思路，但固定 `instanceCount`、单 mesh draw 不能直接完成本文方案 |
-| `vsg::DrawIndexedIndirect` / `vsg::Dispatch` | 可复用的底层命令封装 |
+| 片 | 边长为 `cellSizeMeters` 的方格。 |
+| 一种植物一个 `vsg::LOD` | 子节点个数等于 §2 成功读入的档数，从细到粗。最后一档 `minimumScreenHeightRatio` 为 0 |
+| 位姿 | 该片该物种的全部实例一份位姿。各档 `InstanceNode` 都指向它，并画出全部实例 |
 
-当前状态：**设计方案，尚未实现**。
+位姿就是 `translations`、`rotations`、`scales` 这三块数组。`BufferInfo` 是它们在 `InstanceNode` 上的存放类型，不是另一套数据。
+
+**这一步不做**：按实例选档、视锥内再剔单株、两档抖动、遮挡剔除、八面体采样、按片更换锚点。近远不能整片跳的要求见 [功能目标梳理.md](./功能目标梳理.md) §2，留到 §6。
 
 ---
 
-## 13. 问题自查（待讨论）
+## 2. 片与物种
+
+格子在植被位姿锚点的局部米里划分，不读地形网格。锚点仍是 [实例渲染设计.md](../引擎基础功能/实例渲染设计.md) 的那一个 `MatrixTransform`。实例原点落在这一片的方格里。
+
+输入是一组植物记录，不是三块已经拆开的数组。每条记录有物种 `type` 和一份 `PlantTransform`：`position`（`vsg::vec3`，东、北、天）、`rotation`（`vsg::quat`）、`scale`（`vsg::vec3`）。锚点仍是上面那个双精度矩阵，不另设 `vsg::vec3` 锚点。替身的旋转是单位四元数。
+
+这一步的记录用 [植被系统设计.md](./植被系统设计.md) §4 的 100 棵：10×10，间距 10 米，网格中心在锚点，`type` 相同。数字在代码里写死，不读地形，也不用 `InstanceAttach.cpp` 里那 900 棵。
+
+`splitPlantTiles` 返回 `std::map<CellKey, PlantTile>`。`CellKey` 是物种和东、北向片号，并带有方格中心 `center` 与边长 `sideLength`。片号是 `floor(米 / cellSizeMeters)`，不是米，天向不参与。`center` 与 `sideLength` 不参与键的比较。分片时写入 `center = ((east + 0.5) × sideLength, (north + 0.5) × sideLength, 0)`，`sideLength` 等于 `cellSizeMeters`。`PlantTile` 把这个键和该片该物种的位姿副本放在一起。旋转和缩放与输入一致，组内顺序也与输入一致。`x = -0.1` 的键是 `{0, -1, 0}`，`x = 0` 与边长减 0.1 米是 `{0, 0, 0}`，`x = cellSizeMeters` 是 `{0, 1, 0}`。这 100 棵是 `{0, -1, -1}`、`{0, -1, 0}`、`{0, 0, -1}`、`{0, 0, 0}`，每组 25 棵。不同 `type` 即使站在同一位置也是不同的键：`{0, 0, 0}` 与 `{1, 0, 0}`。map 的遍历顺序不验收。
+
+调用方把一个 `PlantTile` 交给 `createPlantLods`，得到一个 `LOD`。这个函数不再分片，也不从位姿重算方格中心。网格由调用方按从细到粗传入，这里不读 glTF。挂上场景见 §3。不改植被系统设计 §4 的模型路径。没有位姿或网格列表为空时，各记一条警告，不建这个 `LOD`。网格没有包围盒时单株半径按 0，仍建这个 `LOD`。
+
+同一片上每种植被各有一个 `vsg::LOD`。档和单株屏幕高度占比来自 `engine/resources/config/plantsConfig.json`，不再按文件名扫描 `_LOD{n}.gltf`。`plants` 的每一项是一个物种：
+
+| 字段 | 内容 |
+| --- | --- |
+| `type` | 与 `PlantInstance.type` 是同一个整数 |
+| `speciesDirectory` | 该物种的目录，相对资源根 |
+| `lodConfig` | 从上到下是从细到粗。每档是 `file` 和 `screenFraction` |
+
+`file` 相对 `speciesDirectory`。`screenFraction` 沿用 §5：全部有限，从细到粗严格递减，最后一项为 0，前面各项大于 0。`Engine::init` 按资源根把 `config/plantsConfig.json` 读成文本，调用 `loadPlantSpecies`，把物种列表传给 `attachPlantsSystem`。文件打不开，或解析后没有任何物种时，记一条警告，传入空列表，初始化继续，场景不增加植被节点。`attachPlantsSystem` 不解析 JSON，也不改写这两个字符串，由它拼成路径再读网格。读文件用调用方传入的 `Options`。列出的文件读不到就跳过该档和它的占比；剩下的占比不合法，或一个档都读不到，该物种不挂。配置里有、位姿里没有的 `type` 直接跳过，不记警告。同一个 `type` 出现两次时只用先出现的那条，后面的同号条目跳过并记一条警告。位姿仍是 `fakeTreePose`，锚点 LLA 仍是植被系统设计 §4。`cellSizeMeters` 不在这份文件里。按文件名扫描 `_LOD{n}.gltf` 不再作为场景来源。`collectPlantLodFiles` 已删除。验收码 `PLANT-lod-scan` 撤回，保留、不复用。单株半径取各档包围盒对角线一半的最大值，没有包围盒的档按 0。
+
+---
+
+## 3. 场景图
+
+```text
+MatrixTransform                 // 唯一锚点。attachPlantsSystem 挂进场景
+  LOD                           // fakeTreePose 划片后的一片
+    InstanceNode                // 该片的一档网格
+  LOD                           // 下一片
+```
+
+`fakeTreePose` 返回植被系统设计 §4 的 100 棵，全是 `type` 0。`attachPlantsSystem` 接收 §2 传入的物种列表，用这些位姿划片。只取与位姿 `type` 相同的物种，拼好路径读入还在的网格和占比，再逐片调用 `createPlantLods`。物种列表不传进 `createPlantLods`。`createPlantLods` 只接收一片，以及从细到粗的档；每一档是占比和网格。各片 `LOD` 直接挂在锚点下，锚点挂进 `scene`。函数不返回锚点。无椭球时锚点是单位矩阵，有椭球时是植被系统设计 §4 的 LLA。锚点不进启动时的场景包围盒。一个 `LOD` 都没有时，场景不增加节点。`Engine::init` 不再调用 `attachInstanceModel` 和 `attachLodModel`。这两处 demo 仍留在仓库。多档时，每个 `LOD` 按传入顺序从细到粗挂上多个 `InstanceNode`。各档 `minimumScreenHeightRatio` 按 §5 写入。只分片的那一步不挂这些档。
+
+子节点从细排到粗，符合 VSG 的约定。`RecordTraversal` 找到第一个 `bound.r > lodDistance × minimumScreenHeightRatio` 的子节点就返回。一帧一片一种植物只画一档，该档画出这一片里该物种的全部实例。
+
+同一 `vsg::LOD` 下各档的 `translations`、`rotations`、`scales` 是同一份 `BufferInfo`。`firstInstance` 为 0，`instanceCount` 等于该片该物种的实例数。
+
+---
+
+## 4. 包围球
+
+球心是边长为 `cellSizeMeters` 的方格中心，也是选档用的片心。
+
+方格自己的包围球要包住四个角，半径是对角线的一半：
+
+```text
+方格半径 = (边长 / 2) × √2
+```
+
+边长的一半包不住角。
+
+单株半径在 `createPlantLods` 内取各档包围盒对角线一半的最大值，没有包围盒的档按 0。不乘缩放，也不单独提供函数。各档共用这个数，不随当前画出的档改变。对角线长度为 0，或每一档都没有包围盒时，单株半径是 0，仍写包围球。
+
+该片该物种最大一棵的缩放，是全部实例里 `max(|scale.x|, |scale.y|, |scale.z|)` 的最大值。片半径：
+
+```text
+片半径 = 方格半径 + 单株半径 × 最大缩放
+```
+
+`LOD.bound` 的球心是 `PlantTile.key.center`，半径是这个片半径。同一片上另一种植物用自己的单株半径和自己的最大缩放，各算一颗球。
+
+实例原点在方格内时，树冠向外最多伸出「最大那一棵」的包围球半径，因此角上的树冠仍在球内。建片时算一次。
+
+---
+
+## 5. 选档
+
+选档假设球心上有一棵未缩放的树，半径是 §4 的单株半径。片里的树被放大，只把片半径撑大，不改变这棵假设树的大小。
+
+每种植被自己有一组单株屏幕高度占比，个数等于档数，从细到粗严格递减。具体数值本文不写死。最后一档写入 0。其余各档写入：
+
+```text
+minimumScreenHeightRatio = 单株屏幕高度占比 × 片半径 / 单株半径
+```
+
+`片半径 > lodDistance × 写入值` 因此等价于球心那棵树的屏幕高度超过该档的单株占比。距离是相机到球心。片比树大，写入值会大于单株占比，也可以大于 1。
+
+占比由调用方和网格放在同一档里传给 `createPlantLods`，没有缺省值。一组合法的占比全部有限，从细到粗严格递减，最后一项是 0，前面各项大于 0，可以大于 1。最后一项写入 0，不代入上面的公式。前面各项写入公式的结果，不截断。只有一档时该档占比是 `0`，写入 0。不是严格递减、有非有限值、前面有小于等于 0 的项，或最后一项不是 0，记一条警告并返回空，不建这个 `LOD`。先做这套校验。通过之后，单株半径为 0 时各档写入 0，包围球仍按 §4 写。
+
+---
+
+## 6. 后续接在哪
+
+GPU 按实例选档、视锥剔除仍读这一份位姿，并且只处理片级视锥留下的片，不把所有片合成一次 compute。那一步替换「一片一种植物只进一个子节点」。
+
+八面体替换最粗一档的着色，不改变划片、包围球和位姿。见 [八面体渲染.md](./八面体渲染.md)。
+
+---
+
+## 7. 功能梳理
+
+按依赖排列。某一行标出的依赖还没落地时，该行无从按本文验收。状态里的实验都在 `InstanceAttach.cpp` 的 `SPLIT_WITH_LOD`，当前 `attachMode` 不是这个模式。
+
+| # | 功能 | 依赖 | 状态 |
+| --- | --- | --- | --- |
+| 1 | 一组植物记录按物种和 `cellSizeMeters` 边长分成若干组，键是 `CellKey`。不建 `LOD`。替身是植被系统设计 §4 的 100 棵 | 锚点（实例渲染设计） | **分组已实现**。`splitPlantTiles` 按 `PLANT-cell-bin` 分组。`attachPlantsSystem` 调用它 |
+| 2 | 物种的档和 `screenFraction` 来自 `plantsConfig.json`，规则见 §2。`Engine::init` 读文件并调用 `loadPlantSpecies`，把物种列表传入 `attachPlantsSystem`。按文件名收集 `_LOD{n}.gltf` 不再作为场景来源 | `plantsConfig.json` | **已接入**。`Engine::init` 读 `config/plantsConfig.json`。`loadPlantSpecies` 按 `PLANT-lod-config` 读出物种。`collectPlantLodFiles` 已删除。`PLANT-lod-scan` 撤回、不复用 |
+| 3 | 调用方把一个 `PlantTile` 和从细到粗的档交给 `createPlantLods`，得到一个 `LOD`。每一档是占比和网格。子节点个数等于档数。占比按 §5 写入 | 1、2 | **挂接已实现**。`createPlantLods` 按 `PLANT-lod-children` 挂档。占比不在该码的验收里。`attachPlantsSystem` 调用它 |
+| 4 | 各档共用一份位姿 `BufferInfo`，`instanceCount` 覆盖该片该物种的全部实例 | 3 | **共用已实现**。`createPlantLods` 按 `PLANT-lod-share` 共用一份 `BufferInfo`。`attachPlantsSystem` 经 `createPlantLods` 用到它 |
+| 5 | 单株半径取各档包围盒对角线一半的最大值，不乘缩放 | 2 | **不单独实现**。在 `createPlantLods` 内计算，随功能 6 落地 |
+| 6 | 片包围球：球心是分片写入的方格中心，半径为 \((边长 / 2)\sqrt{2}\) 加上单株半径乘该片该物种的最大缩放 | 1、5 | **包围球已实现**。`splitPlantTiles` 写入 `center` 与 `sideLength`。`createPlantLods` 按 `PLANT-lod-bound` 写 `LOD.bound`。没有位姿或网格列表为空时记警告并返回空。网格没有包围盒时单株半径按 0，仍写球。`attachPlantsSystem` 调用它 |
+| 7 | 按 §5 把调用方传入的单株屏幕高度占比换算后写入各档。不合法的占比不建 `LOD`。一帧只进入一个子节点，整片硬切 | 4、6 | **换算已实现**。`createPlantLods` 按 `PLANT-lod-ratio` 写入。不合法的占比记警告并返回空。占比来自传入物种的 `screenFraction`。只进入一个子节点是 `vsg::LOD` 已有行为 |
+| 8 | `attachPlantsSystem` 接收物种列表，用 `fakeTreePose` 的 100 棵划片，只挂位姿里出现的 `type`，把还在的网格和占比建成 `LOD`，直接挂到锚点上，再把锚点挂进场景。无椭球时单位矩阵，有椭球时用植被系统设计 §4 的 LLA。没有 `LOD` 时不增加节点 | 1、2、7 | **已接入**。`attachPlantsSystem` 按 `PLANT-system-attach` 接收物种列表并挂上 |
+
+---
+
+## 8. 验收要点
+
+| 码 | 场景 | 验收 | Catch2 |
+| --- | --- | --- | --- |
+| `PLANT-cell-bin` | 同一物种按 `cellSizeMeters` 边长分成组 | `x = -0.1` 的键是 `{0, -1, 0}`，`x = 0` 与边长减 0.1 米是 `{0, 0, 0}`，组内顺序与输入一致，该组后一棵的旋转和缩放原样保留。`x = cellSizeMeters` 的键是 `{0, 1, 0}`。100 棵是 `{0, -1, -1}`、`{0, -1, 0}`、`{0, 0, -1}`、`{0, 0, 0}`，每组 25。不同 `type` 是 `{0, 0, 0}` 与 `{1, 0, 0}`。不验收 map 的遍历顺序 | `[unit][PLANT-cell-bin]` |
+| `PLANT-lod-config` | 从 JSON 读出物种的档和占比 | 按 `plants` 数组顺序留下物种。`type`、`speciesDirectory` 与原文一致。`lodConfig` 从上到下保留相对路径 `file` 和 `screenFraction`。某一物种的占比不是严格递减，或最后一项不是 0，该物种不出现，其它物种仍在。文本无法解析时没有任何物种 | `[unit][PLANT-lod-config]` |
+| `PLANT-lod-children` | 已经分好的一组位姿挂成一个 `LOD` | 一次调用一个 `LOD`。子节点与网格列表一一对应，从细到粗。不验收占比。网格为空则没有 `LOD` | `[unit][PLANT-lod-children]` |
+| `PLANT-lod-share` | 同一个 `LOD` 的各档共用一份位姿 | 各档的 `translations`、`rotations`、`scales` 分别是同一个 `BufferInfo`。这一份里第二棵的位置、旋转、缩放与输入一致。不验收占比、`firstInstance`、`instanceCount`、`colors` | `[unit][PLANT-lod-share]` |
+| `PLANT-lod-bound` | 一片的 `LOD` 带上方格中心的包围球 | 分片写入的球心是 `(片号 + 0.5) × 边长`，边长是 `cellSizeMeters`，高度 0。片半径是边长一半的 \(\sqrt{2}\) 倍，加上各档包围盒对角线一半的最大值乘该片最大缩放。没有包围盒的档按 0。对角线为 0，或每一档都没有包围盒时，单株半径按 0，仍写包围球。没有位姿，或网格列表为空时，没有 `LOD` | `[unit][PLANT-lod-bound]` |
+| `PLANT-lod-ratio` | 各档写入换算后的屏幕高度占比 | 三档占比是 `0.5`、`0.2`、`0`。单株半径取各档包围盒对角线一半的最大值，较大的盒子不在第一档。片半径是边长一半的 \(\sqrt{2}\) 倍，加上单株半径乘该片最大缩放。前两档写入 `占比 × 片半径 / 单株半径`，其中一档大于 1，不截断。最后一档写入 0。单株半径为 0 时各档写入 0。不是严格递减时没有 `LOD` | `[unit][PLANT-lod-ratio]` |
+| `PLANT-system-attach` | `fakeTreePose` 的 100 棵挂进场景 | 场景增加一个锚点，各片 `LOD` 直接挂在它下面。无椭球时矩阵是单位矩阵，有椭球时等于植被系统设计 §4 的 LLA 变换。这 100 棵是 `type` 0，四个 `LOD`，每片 25 棵，球心是四片方格中心。子节点个数等于该物种成功读入的档数。配置里有、位姿里没有的 `type` 不挂。同一个 `type` 出现两次时只挂先出现的那条。锚点不进启动时的场景包围盒。不验收占比公式，不验收子节点顺序 | `[integration][PLANT-system-attach]` |
+
+---
+
+## 9. TODO
+
+- 划片边长 `cellSizeMeters` 目前写在代码里，需要改为在 JSON 中配置。不放进 `plantsConfig.json` 的物种档列表
+
+---
+
+## 10. 与现有文档关系
+
+| 文档 | 关系 |
+| --- | --- |
+| [unreal植被实例方案参考.md](./unreal植被实例方案参考.md) | 256 米格子、一格一种一个绘制单位的对照。本文不采用其组件内按簇选档 |
+| [关键决策.md](./关键决策.md) | 本文是其中「LOD 分层实例」这一步的语义。GPU 按实例、八面体仍按该文的顺序，后做 |
+| [植被系统设计.md](./植被系统设计.md) | 格子上的物种、数组和锚点从哪来。本文规定一片一种植物如何选档 |
+| [实例渲染设计.md](../引擎基础功能/实例渲染设计.md) | 唯一锚点，以及位姿三块数组在 `InstanceNode` 上的 `BufferInfo`。本文让一片一种植物的各档共用这一份 |
+| [功能目标梳理.md](./功能目标梳理.md) | §2 的连续换带本文做不到，整片硬切。§3 的成本和八面体不在这一步 |
+| [八面体渲染.md](./八面体渲染.md) | 最粗一档以后要换上的着色 |
+
+---
+
+## 11. 问题自查（待讨论）
 
 > 审查发现的未决问题先在此登记，不直接改正文。
 
 暂无待讨论项。
-
-
