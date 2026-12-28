@@ -90,7 +90,7 @@ flowchart TB
 | 机制 | 语义 | 本程序 |
 |------|------|------|
 | `PreTranslateMessage` / `handleHostInput` | **按键/鼠标事件**（派发前拦截） | 控眼点时吞相机键；`WM_LBUTTONDOWN` 判定进入/退出；命令行 Enter |
-| `OnTimer` + `GetAsyncKeyState` | **定时轮询**（每 ~16ms 采样一次） | WASD/CE/方向键 → 持续移动 |
+| `OnTimer` + `GetAsyncKeyState` | **定时轮询**（每 ~16ms 采样一次） | WASD/CE/数字键 1–6 → 持续移动；方向键吞掉但不改姿态 |
 
 ```text
 瞬时动作（进入/退出眼点控制）→ 走事件：单击 eyePoint / 单击树上其它项

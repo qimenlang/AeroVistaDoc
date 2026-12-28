@@ -170,7 +170,7 @@ viewhost 作为 Host 端恒发 **LLA**（同步只 LLA；`cigi_wire::EyePose` �
 
 - WASD「前后左右」= 沿当前 `yaw` 的**机头局部水平面**平移（随朝向旋转），非地理固定 N/S/E/W。
 - C/E「上下」= 绝对垂直（`alt` 增减）。
-- 方向键 = 姿态（yaw / pitch），不产生平移。
+- 数字键 1/3、5/2、4/6 = 姿态（yaw / pitch / roll），不产生平移。方向键不改姿态。roll 不改变 WASD/CE 的平移方向。
 
 **局部平移 → LLA 增量（初版局部平面近似）**：每帧平移量小，用 WGS-84 简化球近似（1° lat ≈ 111320 m；1° lon ≈ 111320·cos(lat) m）：
 
@@ -185,7 +185,7 @@ alt += dUp
 ```
 
 - `dFwd` / `dRight` / `dUp` 为每帧位移（米），由按键映射产生（§4.5）。
-- 经度越界按 [lla位姿传输设计.md](./lla位姿传输设计.md) §5 normalize 到 `(-180, 180]`；**纬度 clamp 到 `[-89.9, 89.9]`**（避免 lat 越界触发 CCL bound check 拒包，同时避免 `cos(lat)→0` 使经度增量除零）；pitch 越界同样 clamp 到 `[-89.9, 89.9]`；**yaw 累加后 normalize 到 `(-180, 180]`**（避免方向键持续偏航导致 yaw 无限增长、`float` 精度劣化——`CigiWire.cpp` 的 `llaEyeInRange` 不校验 yaw）。
+- 经度越界按 [lla位姿传输设计.md](./lla位姿传输设计.md) §5 normalize 到 `(-180, 180]`；**纬度 clamp 到 `[-89.9, 89.9]`**（避免 lat 越界触发 CCL bound check 拒包，同时避免 `cos(lat)→0` 使经度增量除零）；pitch 越界同样 clamp 到 `[-89.9, 89.9]`；**yaw 与 roll 累加后 normalize 到 `(-180, 180]`**（避免持续偏航或滚转导致角度无限增长、`float` 精度劣化——`CigiWire.cpp` 的 `llaEyeInRange` 不校验 yaw / roll）。
 - **极区数值说明**：clamp 后 `cos(lat)` 最小约 `cos(89.9°) ≈ 0.00175`，经度增量会放大约 570 倍，但**不会除零**；经度增量后仍 normalize，数值安全，仅「单位米对应的经度分辨率」随纬度升高而降低——属局部平面近似的固有精度损失，非错误。
 
 ### 4.3 帧节拍与线程模型
@@ -237,9 +237,9 @@ UI 定时器仍 10ms，只驱动：仪表盘文案刷新（~10Hz）、IG 列表�
 
 - 场景树中单击 `eyePoint` 节点（标签/图标）进入眼点键盘操控；单击树上**其它项**、树内空白，或其它 Pane / 仪表盘控件，退出操控。节点文案在 `eyePoint` / `eyePoint [控制中]` 间切换。
 - 实现：在 `handleHostInput` 里处理 `WM_LBUTTONDOWN`，用 `HitTest` 的 `TVHT_ONITEM*` 判断是否点在 `eyePoint` 上——TreeView 点空白往往**不发** `NM_CLICK`，不能只靠通知。点在树客户区空白、静态文本、分组框或仪表盘客户区时：吞掉点击、`SelectItem(null)`，并把焦点放到客户区外的只读 `CEdit` 承接点。不能 `SetFocus` 给 FormView 本身——`DefDlgProc` 会立刻把焦点交回第一个 `WS_TABSTOP`，方向键仍会走树。按钮等可持焦控件仍自己接管焦点。停靠条与 FormView 是兄弟窗口，`WalkPreTranslateTree` 到不了 View；Frame 在自己的 `PreTranslateMessage` 里转调 `handleHostInput`（不能转调 `CFormView::PreTranslateMessage`，会再进 Frame 形成递归）。**点在树上时** `handleEyeControlClick` 已写入 `_controlling`：命中 `eyePoint` 进入、点其它项退出；返回 `false` 只表示不吞点击（交给树选中并持焦），调用方不得再清 `_controlling`。
-- 控眼点期间 `handleHostInput` **吞掉**方向键与 WASD/CE，避免焦点仍在树上时 TreeView 也拿方向键换选中项；相机位移仍由定时器 `GetAsyncKeyState` 读取。
+- 控眼点期间 `handleHostInput` **吞掉**方向键、主键区与小键盘数字 1–6、以及 WASD/CE，避免焦点仍在树上时 TreeView 也拿这些键换选中项。方向键不再改姿态，按了等于没按。相机位移仍由定时器 `GetAsyncKeyState` 读取。NumLock 关掉时小键盘不产生 `VK_NUMPAD*`，因而不驱动姿态。
 - **无**「开始控制」toggle 按钮；**无**空格热键切换。
-- 语义 = **键盘操控的启用/禁用**：进入后 WASD/CE/方向键生效；退出后键盘不再响应，眼点保持当前值不变。
+- 语义 = **键盘操控的启用/禁用**：进入后 WASD/CE 与数字键 1–6 生效；退出后键盘不再响应，眼点保持当前值不变。
 - 仅 `_controlling == true` 时才轮询 `GetAsyncKeyState`，避免全局物理键状态与其它输入冲突。
 
 **键盘读取的三个坑（MFC 对话框模板仍适用：`CFormView` 走 `IsDialogMessage`）**：
@@ -257,7 +257,7 @@ void ViewHostView::onTick()
     if (_controlling)
     {
         double dFwd = 0.0, dRight = 0.0, dUp = 0.0;
-        double dyaw = 0.0, dpitch = 0.0;
+        double dyaw = 0.0, dpitch = 0.0, droll = 0.0;
 
         if (GetAsyncKeyState('W') & 0x8000) dFwd   += _moveStep;
         if (GetAsyncKeyState('S') & 0x8000) dFwd   -= _moveStep;
@@ -266,12 +266,15 @@ void ViewHostView::onTick()
         if (GetAsyncKeyState('E') & 0x8000) dUp    += _moveStep;
         if (GetAsyncKeyState('C') & 0x8000) dUp    -= _moveStep;
 
-        if (GetAsyncKeyState(VK_LEFT)  & 0x8000) dyaw   += _turnStepDeg;
-        if (GetAsyncKeyState(VK_RIGHT) & 0x8000) dyaw   -= _turnStepDeg;
-        if (GetAsyncKeyState(VK_UP)    & 0x8000) dpitch += _turnStepDeg;
-        if (GetAsyncKeyState(VK_DOWN)  & 0x8000) dpitch -= _turnStepDeg;
+        // digitDown：主键区 '1'–'6' 或小键盘 VK_NUMPAD1–6。方向键不采样。
+        if (digitDown(1)) dyaw   += _turnStepDeg; // 左转，+yaw
+        if (digitDown(3)) dyaw   -= _turnStepDeg; // 右转，−yaw
+        if (digitDown(5)) dpitch += _turnStepDeg; // 抬头
+        if (digitDown(2)) dpitch -= _turnStepDeg; // 低头
+        if (digitDown(4)) droll  -= _turnStepDeg; // 朝机头看逆时针
+        if (digitDown(6)) droll  += _turnStepDeg; // 朝机头看顺时针
 
-        applyManualStep(_eye, dFwd, dRight, dUp, dyaw, dpitch);  // §4.2 换算到 lat/lon/alt/ypr
+        applyManualStep(_eye, dFwd, dRight, dUp, dyaw, dpitch, droll);  // §4.2 换算到 lat/lon/alt/ypr
     }
 
     // 2. 扇出（_controlling 为 false 时 _eye 不变，仍持续扇出当前眼点）
@@ -281,7 +284,7 @@ void ViewHostView::onTick()
 ```
 
 - `_controlling` = 场景树是否选中/命中 `eyePoint`（单击进入、单击其它项退出）；`_moveStep` / `_turnStepDeg` 为每帧增量（按实际 dt 归一化，见 §4.3，单位米/度）。
-- `applyManualStep(eye, dFwd, dRight, dUp, dyawDeg, dpitchDeg)` 为**自由函数**（`aerovista::viewhost`），按 §4.2 把 `dFwd`/`dRight`/`dUp` 换算成 lat/lon/alt，把 `dyaw`/`dpitch` 累加到 YPR；从当前 `_eye` 累积。
+- `applyManualStep(eye, dFwd, dRight, dUp, dyawDeg, dpitchDeg, drollDeg = 0)` 为**自由函数**（`aerovista::viewhost`；platform 有同名副本），按 §4.2 把 `dFwd`/`dRight`/`dUp` 换算成 lat/lon/alt，把 `dyaw`/`dpitch`/`droll` 累加到 YPR。yaw / roll normalize 到 `(-180, 180]`，pitch clamp 到 `[-89.9, 89.9]`。不传 `drollDeg` 时滚转增量是 0。从当前 `_eye` 累积。
 
 **`_eye` 初始化（写死，恒 LLA）**：
 
@@ -301,12 +304,15 @@ void ViewHostView::onTick()
 | D | 右移（机头右侧） |
 | E | 上升（alt +） |
 | C | 下降（alt −） |
-| ← | 偏航左转（`+yaw` → 西） |
-| → | 偏航右转（`−yaw` → 东） |
-| ↑ | 俯仰抬头（`+pitch`） |
-| ↓ | 俯仰低头（`−pitch`） |
+| 1（主键区与小键盘） | 偏航左转（`+yaw` → 西） |
+| 3 | 偏航右转（`−yaw` → 东） |
+| 5 | 俯仰抬头（`+pitch`） |
+| 2 | 俯仰低头（`−pitch`） |
+| 4 | 滚转逆时针（`−roll`，朝机头看，左翼下沉） |
+| 6 | 滚转顺时针（`+roll`，朝机头看，右翼下沉） |
+| ← → ↑ ↓ | 不改姿态。控眼点时仍吞掉，避免场景树换选中项 |
 
-> C/E 上下方向（E=上 / C=下）与 pitch 正负以实现时对齐 §4.2 的 ENU 约定为准，常量可调。
+> C/E 上下方向（E=上 / C=下）与 pitch 正负以实现时对齐 §4.2 的 ENU 约定为准，常量可调。yaw / pitch / roll 共用 `_turnRate`。对向键同时按下互相抵消。7/8/9/0 不绑定。命令行编辑框有焦点时，这些数字键不驱动眼点。
 
 ### 4.5 实体摆放（Host 控制 IG 实体位姿）
 
@@ -467,7 +473,7 @@ void broadcastEntityAuthority();                 // ready 路径：按表当前�
 - **键盘读取用 `GetAsyncKeyState` 轮询（否决 `OnKeyDown`）**：对话框焦点在子控件上时 `WM_KEYDOWN` 不路由到对话框，且按下有重复延迟；物理键状态轮询与焦点无关、连续输入跟手，但需 `_controlling` 开关避免与文字输入冲突（§4.4）。
 - **恒 LLA 眼点（非 ECEF）**：viewhost 发 LLA（lat/lon/alt + 当地 ENU YPR），配合 engine 椭球场景；ECEF 仅是 IG 侧渲染坐标，`cigi_wire::EyePose` 无发 ECEF 选项（§4.2）。
 - **程序放 `thirdparty/sync/examples/`**：viewhost 是 sync 库的 Host 接入示例，与 `minimal_viewhost.cpp` 并列，不进 `tools/`（§3）。
-- **平移参考系 = 机头局部（否决地理固定 N/S/E/W）**：WASD 沿当前 `yaw` 的机头局部水平面移动，配合方向键 yaw/pitch 的姿态控制更符合「驾驶」直觉；上下用绝对垂直 alt（§4.2）。
+- **平移参考系 = 机头局部（否决地理固定 N/S/E/W）**：WASD 沿当前 `yaw` 的机头局部水平面移动，配合数字键 yaw/pitch/roll 的姿态控制更符合「驾驶」直觉；上下用绝对垂直 alt。roll 不倾斜平移方向（§4.2）。
 - **测试范围分层（写死）**：MFC UI 不测。子集解析挂 `thirdparty/config/tests`；`HostDataManager` 的查空、失败重载、运行期更新、组包，以及步进换算，挂 `thirdparty/sync/tests` `[unit]`（§6）。`HostDriver` 通过测 Manager + Host↔IG / 中继门闩用例覆盖，不测对话框与探测包。
 - **Host 分层（§4.0；进库）**：`aerovista::sync::HostDriver` = `HostSync` + `HostDataManager` + 可选虚 `IgSync`；viewhost 直接持该类型，UI 只调 Driver。否决权威表并入 `HostSync`，否决 MFC 组包，否决 examples 第二套 `HostDriver`。
 - **眼点操控（决策）**：viewhost 只保留键盘手动操控眼点，不做自动圆周轨迹。眼点由初始值起步，经 `applyManualStep` 累积。
