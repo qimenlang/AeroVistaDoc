@@ -233,7 +233,7 @@ igSync.connect(ig.target);
 ```
 
 **归属边界**：
-- `viewDefinition` 组对应结构体 `ViewDefinition`（成员与 JSON 键同名：`viewID` / `offsetDeg` / `requireConnectedIg` / `vfov` / `window`）。`near` / `far` 的成员是 `nearClip` / `farClip`（Windows 历史宏会吞掉 `near`、`far`）。`requireConnectedIg` 由 `Engine::initSync` 消费（connect 失败是否拒绝）；`viewID` 由 IgSync **HELLO 上报**（报文里仍叫 `channelId`；[平台同步设计.md](./平台同步设计.md) §6.3）；`offsetDeg` 由 Engine `CameraDriver` 消费。JSON 键是 `heading` / `pitch` / `roll`（三者同时出现才合法）。`heading` 为顺时针航向，读入时 `OffsetDeg.yaw = -heading`，之后只使用右手 yaw。`window` 成员是 `posX` / `posY` / `width` / `height`。
+- `viewDefinition` 组对应结构体 `ViewDefinition`（成员与 JSON 键同名：`viewID` / `offsetDeg` / `requireConnectedIg` / `vfov` / `window`）。`near` / `far` 的成员是 `nearClip` / `farClip`（Windows 历史宏会吞掉 `near`、`far`）。`requireConnectedIg` 由 `Engine::initSync` 消费（connect 失败是否拒绝）；无参 `Engine::init()` 不因该失败而中止；`viewID` 由 IgSync **HELLO 上报**（报文里仍叫 `channelId`；[平台同步设计.md](./平台同步设计.md) §6.3）；`offsetDeg` 由 Engine `CameraDriver` 消费。JSON 键是 `heading` / `pitch` / `roll`（三者同时出现才合法）。`heading` 为顺时针航向，读入时 `OffsetDeg.yaw = -heading`，之后只使用右手 yaw。`window` 成员是 `posX` / `posY` / `width` / `height`。
 - `hostConfig`/`igConfig` = 传输参数（sync 库，§4.1）。
 - `model`/`entitiesFilePath`/`camera`/`injectEllipsoidIfMissing`/`groundGrid` = engine 渲染属性。`window` 与视场写在 `viewDefinition` 对象内。
 
